@@ -1,0 +1,35 @@
+# 類似度モデルの設定。追加は同じ形式で項目を足すだけ（再起動不要・ブラウザ再読込）。
+# bigram は失敗時の退避先なので削除しないでください。
+# floor/ceil: cosine を (cos-floor)/(ceil-floor) で 0〜1 に校正して閾値と比較します。
+default: bigram
+models:
+  - id: bigram
+    label: 簡易方式（文字bigram）
+    type: bigram
+    floor: 0
+    ceil: 0.6
+    calibrate_w1: false
+  - id: e5-small
+    label: multilingual-e5-small
+    type: transformers
+    repo: Xenova/multilingual-e5-small
+    query_prefix: "query: "
+    passage_prefix: "passage: "
+    floor: 0.70
+    ceil: 1.00
+
+  # 追加例（コメントを外し、setup.bat <id> でモデルを取得）
+  # - id: e5-base
+  #   label: multilingual-e5-base
+  #   type: transformers
+  #   repo: Xenova/multilingual-e5-base
+  #   query_prefix: "query: "
+  #   passage_prefix: "passage: "
+  #   floor: 0.70
+  #   ceil: 1.00
+  # - id: minilm
+  #   label: paraphrase-multilingual-MiniLM-L12-v2
+  #   type: transformers
+  #   repo: Xenova/paraphrase-multilingual-MiniLM-L12-v2
+  #   floor: 0
+  #   ceil: 1.00
