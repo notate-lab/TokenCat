@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { strip, detectType, precompress } from './js/compressors.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATS_FILE = path.join(__dirname, 'tokencat-mcp-stats.json');
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'assets', '__pycache__']);
 const TARGET_EXTS = new Set(['.js', '.mjs', '.ts', '.tsx', '.jsx', '.py', '.go', '.rs', '.java', '.md', '.json', '.yaml', '.yml', '.html', '.css']);
+const SENSITIVE = /^(\.env|\.npmrc|\.netrc|id_rsa|id_ed25519)|\.(pem|key|p12|pfx)$|credential|secret/i;
 const ERRW = /error|exception|failed|failure|critical|fatal|crash|panic|abort|timeout|denied|rejected|エラー|失敗/i;
 
 const queryCache = new Map();
@@ -18,9 +20,9 @@ function estTokens(t) {
 }
 
 function bigramVec(t) {
-  const v = new Float32Array(256);
+  const v = new Float32Array(512);
   const s = t.toLowerCase();
-  for (let i = 0; i < s.length - 1; i++) v[((s.charCodeAt(i) * 31 + s.charCodeAt(i + 1)) >>> 0) % 256]++;
+  for (let i = 0; i < s.length - 1; i++) v[((s.charCodeAt(i) * 31 + s.charCodeAt(i + 1)) >>> 0) % 512]++;
   let norm = 0;
   for (const x of v) norm += x * x;
   norm = Math.sqrt(norm) || 1;
@@ -33,75 +35,44 @@ function cosSim(a, b) {
   return s;
 }
 
-function compressPromptText(rawText, keepRatio = 0.6) {
-  const t = rawText.replace(/\x1b\[[0-9;]*m/g, '').replace(/[\t ]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+function compressPromptText(rawText, keepRatio = 0.6, intent = '') {
+  const t = strip(rawText).trim();
   if (!t) return { compressed: '', rawTokens: 0, prunedTokens: 0, savedTokens: 0, type: 'empty' };
 
   const rawTokens = estTokens(t);
-  let type = 'text';
+  const type = detectType(t);   // json / diff / search / log / text（画面側と同じ js/compressors.js）
   let compressed = t;
 
-  if (/^\s*[\[{]/.test(t)) {
-    try {
-      const parsed = JSON.parse(t);
-      type = 'json';
-      if (Array.isArray(parsed) && parsed.length > 8) {
-        const head = parsed.slice(0, 3);
-        const tail = parsed.slice(-2);
-        compressed = JSON.stringify([...head, { _tokencat_omitted: `${parsed.length - 5} items omitted` }, ...tail]);
-      } else {
-        compressed = JSON.stringify(parsed);
-      }
-    } catch {}
-  } else if (/^(diff --git|@@|--- a\/)/m.test(t)) {
-    type = 'diff';
-    const L = t.split('\n');
-    compressed = L.filter((l, i) => !/^ /.test(l) || /^[+-]/.test(L[i - 1] || '') || /^[+-]/.test(L[i + 1] || '')).join('\n');
+  if (type === 'text') {
+    if (t.length >= 250) {
+        const sents = t.split(/(?<=[。！？\n])/).map(s => s.trim()).filter(Boolean);
+        if (sents.length > 3) {
+          const fullVec = bigramVec(t);
+          const scored = sents.map((s, idx) => ({
+            s,
+            idx,
+            tok: estTokens(s),
+            score: cosSim(bigramVec(s), fullVec) + (idx === 0 ? 0.3 : 0) + (ERRW.test(s) ? 0.25 : 0)
+          }));
+          scored.sort((a, b) => b.score - a.score);
+          let used = 0;
+          const limit = Math.max(40, Math.round(rawTokens * keepRatio));
+          const selected = new Array();
+          for (const item of scored) {
+            if (used + item.tok > limit && selected.length >= 2) continue;
+            selected.push(item);
+            used += item.tok;
+          }
+          selected.sort((a, b) => a.idx - b.idx);
+          compressed = selected.map(x => x.s).join('\n');
+        }
+
+    }
   } else {
-    const L = t.split('\n');
-    const errRate = L.filter(l => /error|fail|pass|warn|\|\||npm |^\s*(at|File)/i.test(l)).length / (L.length || 1);
-    if (L.length >= 8 && errRate > 0.25) {
-      type = 'log';
-      const cnt = new Map();
-      const keep = new Array();
-      L.forEach((l, i) => {
-        if (ERRW.test(l) || i < 3 || i >= L.length - 3) {
-          keep.push({ l, c: null });
-          return;
-        }
-        const key = l.replace(/0x[0-9a-f]+|\d+/gi, '#').replace(/\s+/g, ' ').trim();
-        const found = cnt.get(key);
-        if (found) found.n++;
-        else {
-          const obj = { n: 1 };
-          cnt.set(key, obj);
-          keep.push({ l, c: obj });
-        }
-      });
-      compressed = keep.map(x => x.c && x.c.n > 1 ? `${x.l} (×${x.c.n})` : x.l).join('\n');
-    } else if (t.length >= 250) {
-      type = 'text';
-      const sents = t.split(/(?<=[。！？\n])/).map(s => s.trim()).filter(Boolean);
-      if (sents.length > 3) {
-        const fullVec = bigramVec(t);
-        const scored = sents.map((s, idx) => ({
-          s,
-          idx,
-          tok: estTokens(s),
-          score: cosSim(bigramVec(s), fullVec) + (idx === 0 ? 0.3 : 0) + (ERRW.test(s) ? 0.25 : 0)
-        }));
-        scored.sort((a, b) => b.score - a.score);
-        let used = 0;
-        const limit = Math.max(40, Math.round(rawTokens * keepRatio));
-        const selected = new Array();
-        for (const item of scored) {
-          if (used + item.tok > limit && selected.length >= 2) continue;
-          selected.push(item);
-          used += item.tok;
-        }
-        selected.sort((a, b) => a.idx - b.idx);
-        compressed = selected.map(x => x.s).join('\n');
-      }
+    // 画面の見積りと同じルール（JSONはキー維持・ID保護・エラー行・外れ値・長文のマーカー化、ログ/検索/diffの集約）
+    compressed = precompress(t, t, type, intent, null).c;
+    if (type === 'json' && compressed === t) {
+      try { const mini = JSON.stringify(JSON.parse(t)); if (mini.length < t.length) compressed = mini; } catch {}
     }
   }
 
@@ -113,7 +84,7 @@ function compressPromptText(rawText, keepRatio = 0.6) {
 function walkFiles(dir, out = new Array()) {
   if (!fs.existsSync(dir)) return out;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (IGNORE_DIRS.has(ent.name)) continue;
+    if (IGNORE_DIRS.has(ent.name) || SENSITIVE.test(ent.name)) continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walkFiles(full, out);
     else if (TARGET_EXTS.has(path.extname(ent.name).toLowerCase())) out.push(full);
@@ -283,7 +254,8 @@ rl.on('line', line => {
               type: 'object',
               properties: {
                 text: { type: 'string', description: '圧縮したいテキスト・ログ・プロンプト' },
-                keepRatio: { type: 'number', description: '文章の残存率（0.1〜1.0、既定0.6）' }
+                keepRatio: { type: 'number', description: '文章の残存率（0.1〜1.0、既定0.6）' },
+                intent: { type: 'string', description: '任意。圧縮後に何を知りたいか（依頼文）。含まれるIDやUUIDを持つ行をJSON・検索結果から残すために使う' }
               },
               required: new Array('text')
             }
@@ -294,7 +266,7 @@ rl.on('line', line => {
   } else if (method === 'tools/call') {
     const args = params?.arguments || {};
     if (params?.name === 'tokencat_compress_prompt') {
-      const pComp = compressPromptText(args.text || '', args.keepRatio || 0.6);
+      const pComp = compressPromptText(args.text || '', args.keepRatio || 0.6, args.intent || '');
       recordStats({
         mode: `Prompt Compress (${pComp.type})`,
         query: (args.text || '').slice(0, 60),

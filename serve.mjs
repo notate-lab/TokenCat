@@ -3,12 +3,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
 const STATS_FILE = path.join(__dirname, 'tokencat-mcp-stats.json');
 const MCP_SCRIPT = path.join(__dirname, 'mcp-server.mjs');
+
+// --- セキュリティ設定 ---
+// 127.0.0.1 のみで待ち受け、Host / Origin / Sec-Fetch-Site を検査し、起動ごとのセッショントークン(Cookie)を要求する。
+const HOST = process.env.HOST || '127.0.0.1';
+const TOKEN = crypto.randomBytes(24).toString('hex');
+const ALLOWED_HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
+const ORIGINS = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`]);
+const tokenOk = t => typeof t === 'string' && t.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN));
+const deny = (res, code, msg) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ error: msg })); };
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -38,10 +48,54 @@ const CMD_MD = [
   ''
 ].join('\n');
 
+// プロジェクトのパス: 空欄なら現在のフォルダ。指定時は存在するディレクトリで、ホームフォルダ配下のみ許可する。
+function resolveProjectDir(p) {
+  if (!p) return process.cwd();
+  const d = path.resolve(String(p));
+  if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Error(`プロジェクトのパスが見つかりません: ${d}`);
+  const rel = path.relative(os.homedir(), d);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`ホームフォルダ配下のパスのみ指定できます: ${d}`);
+  return d;
+}
+
+// 既存のJSONを厳密に読む。解析できない場合は例外にして、書き込まずに中止する。
+function readJsonStrict(p, fallback) {
+  if (!fs.existsSync(p)) return fallback;
+  let v;
+  try { v = JSON.parse(fs.readFileSync(p, 'utf8')); }
+  catch (e) { throw new Error(`${p} をJSONとして解析できないため中止しました（何も変更していません）: ${e.message}`); }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`${p} の形式が想定外のため中止しました（何も変更していません）`);
+  return v;
+}
+
+// 初回だけ元ファイルを .tokencat.bak に退避し、一時ファイル経由で置き換える。
+function writeJsonSafe(p, obj) {
+  let bak = null;
+  if (fs.existsSync(p)) {
+    bak = p + '.tokencat.bak';
+    if (fs.existsSync(bak)) bak = null;
+    else fs.copyFileSync(p, bak);
+  }
+  const tmp = p + '.tokencat.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  fs.renameSync(tmp, p);
+  return bak;
+}
+
 function registerAllTools(targetDir) {
-  const projDir = targetDir && fs.existsSync(targetDir) ? path.resolve(targetDir) : process.cwd();
+  const projDir = resolveProjectDir(targetDir);
   const home = os.homedir();
   const registered = new Array();
+
+  const claudeJsonPath = path.join(home, '.claude.json');
+  const dotMcpPath = path.join(projDir, '.mcp.json');
+  const vscodeMcpPath = path.join(projDir, '.vscode', 'mcp.json');
+
+  // 先に3つとも読み込んで検証する（途中で失敗しても、何も書き込まれない）
+  const claudeCfg = readJsonStrict(claudeJsonPath, {});
+  const dotMcp = readJsonStrict(dotMcpPath, { mcpServers: {} });
+  const vscodeMcp = readJsonStrict(vscodeMcpPath, { servers: {} });
+  const note = bak => (bak ? `（元ファイルを退避: ${bak}）` : '');
 
   const claudeCmdDir = path.join(home, '.claude', 'commands');
   fs.mkdirSync(claudeCmdDir, { recursive: true });
@@ -49,15 +103,9 @@ function registerAllTools(targetDir) {
   fs.writeFileSync(globalCmdPath, CMD_MD, 'utf8');
   registered.push(`Claude Code コマンド: ${globalCmdPath}`);
 
-  const claudeJsonPath = path.join(home, '.claude.json');
-  let claudeCfg = {};
-  if (fs.existsSync(claudeJsonPath)) {
-    try { claudeCfg = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8')); } catch {}
-  }
   claudeCfg.mcpServers = claudeCfg.mcpServers || {};
   claudeCfg.mcpServers.tokencat = { command: 'node', args: new Array(MCP_SCRIPT) };
-  fs.writeFileSync(claudeJsonPath, JSON.stringify(claudeCfg, null, 2), 'utf8');
-  registered.push(`Claude Code MCP: ${claudeJsonPath}`);
+  registered.push(`Claude Code MCP: ${claudeJsonPath}${note(writeJsonSafe(claudeJsonPath, claudeCfg))}`);
 
   const projClaudeCmdDir = path.join(projDir, '.claude', 'commands');
   fs.mkdirSync(projClaudeCmdDir, { recursive: true });
@@ -65,15 +113,9 @@ function registerAllTools(targetDir) {
   fs.writeFileSync(projCmdPath, CMD_MD, 'utf8');
   registered.push(`Claude Cowork コマンド: ${projCmdPath}`);
 
-  const dotMcpPath = path.join(projDir, '.mcp.json');
-  let dotMcp = { mcpServers: {} };
-  if (fs.existsSync(dotMcpPath)) {
-    try { dotMcp = JSON.parse(fs.readFileSync(dotMcpPath, 'utf8')); } catch {}
-  }
   dotMcp.mcpServers = dotMcp.mcpServers || {};
   dotMcp.mcpServers.tokencat = { command: 'node', args: new Array(MCP_SCRIPT) };
-  fs.writeFileSync(dotMcpPath, JSON.stringify(dotMcp, null, 2), 'utf8');
-  registered.push(`Claude Cowork MCP: ${dotMcpPath}`);
+  registered.push(`Claude Cowork MCP: ${dotMcpPath}${note(writeJsonSafe(dotMcpPath, dotMcp))}`);
 
   const ghPromptDir = path.join(projDir, '.github', 'prompts');
   fs.mkdirSync(ghPromptDir, { recursive: true });
@@ -81,17 +123,10 @@ function registerAllTools(targetDir) {
   fs.writeFileSync(ghPromptPath, CMD_MD, 'utf8');
   registered.push(`GitHub Copilot プロンプト: ${ghPromptPath}`);
 
-  const vscodeDir = path.join(projDir, '.vscode');
-  fs.mkdirSync(vscodeDir, { recursive: true });
-  const vscodeMcpPath = path.join(vscodeDir, 'mcp.json');
-  let vscodeMcp = { servers: {} };
-  if (fs.existsSync(vscodeMcpPath)) {
-    try { vscodeMcp = JSON.parse(fs.readFileSync(vscodeMcpPath, 'utf8')); } catch {}
-  }
+  fs.mkdirSync(path.dirname(vscodeMcpPath), { recursive: true });
   vscodeMcp.servers = vscodeMcp.servers || {};
   vscodeMcp.servers.tokencat = { command: 'node', args: new Array(MCP_SCRIPT) };
-  fs.writeFileSync(vscodeMcpPath, JSON.stringify(vscodeMcp, null, 2), 'utf8');
-  registered.push(`GitHub Copilot MCP: ${vscodeMcpPath}`);
+  registered.push(`GitHub Copilot MCP: ${vscodeMcpPath}${note(writeJsonSafe(vscodeMcpPath, vscodeMcp))}`);
 
   return registered;
 }
@@ -156,18 +191,25 @@ setInterval(() => {
 function readBody(req) {
   return new Promise(resolve => {
     let body = '';
-    req.on('data', c => body += c);
+    req.on('data', c => { body += c; if (body.length > 1e6) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(body || '{}')); } catch { resolve({}); } });
   });
 }
 
 http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  // DNSリバインディング対策: Hostが localhost / 127.0.0.1 以外なら拒否
+  if (!ALLOWED_HOSTS.has(req.headers.host || '')) return deny(res, 403, 'forbidden host');
+  const url = new URL(req.url, `http://${req.headers.host}`);
 
-  const url = new URL(req.url, `http://localhost:${PORT}`);
+  if (url.pathname.startsWith('/api/')) {
+    // CORSヘッダーは付けない（同一オリジンのみ）。他サイト・他ポートからの要求は拒否する
+    const origin = req.headers.origin, site = req.headers['sec-fetch-site'];
+    if (origin && !ORIGINS.has(origin)) return deny(res, 403, 'forbidden origin');
+    if (site && site !== 'same-origin') return deny(res, 403, 'cross-site request blocked');
+    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+    const m = /(?:^|;\s*)tokencat_session=([0-9a-f]+)/.exec(req.headers.cookie || '');
+    if (!tokenOk(m && m[1])) return deny(res, 401, `unauthorized: http://localhost:${PORT}/ をブラウザで開き直してください`);
+  }
 
   if (url.pathname === '/api/mcp-stream') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' });
@@ -199,7 +241,7 @@ http.createServer(async (req, res) => {
   if (url.pathname === '/api/test-mcp' && req.method === 'POST') {
     try {
       const { projectDir } = await readBody(req);
-      const stats = await runSimulatedMcpTest(projectDir);
+      const stats = await runSimulatedMcpTest(resolveProjectDir(projectDir));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, stats }));
     } catch (e) {
@@ -208,14 +250,26 @@ http.createServer(async (req, res) => {
     }
   }
 
-  let filePath = path.join(__dirname, url.pathname === '/' ? 'index.html' : url.pathname);
-  if (!filePath.startsWith(__dirname)) { res.writeHead(403); return res.end('Forbidden'); }
+  let rel;
+  try { rel = decodeURIComponent(url.pathname); } catch { return deny(res, 400, 'bad request'); }
+  let filePath = path.resolve(__dirname, '.' + (rel === '/' ? '/index.html' : rel));
+  const relPath = path.relative(__dirname, filePath);
+  // フォルダ外、ドットで始まる名前（.git など）、統計ファイルは配信しない
+  if (relPath.startsWith('..') || path.isAbsolute(relPath) || relPath.split(path.sep).some(p => p.startsWith('.')) || filePath === STATS_FILE) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) filePath = path.join(filePath, 'index.html');
   if (!fs.existsSync(filePath)) { res.writeHead(404); return res.end('Not Found'); }
 
   const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
+  if (filePath === path.join(__dirname, 'index.html')) {
+    // 画面を開いたときだけ、起動ごとのセッショントークンをCookieで渡す（JSから読めない・同一サイト限定）
+    headers['Set-Cookie'] = `tokencat_session=${TOKEN}; HttpOnly; SameSite=Strict; Path=/`;
+    headers['Cache-Control'] = 'no-store';
+  }
+  res.writeHead(200, headers);
   fs.createReadStream(filePath).pipe(res);
-}).listen(PORT, () => {
-  console.log(`TokenCat server running at http://localhost:${PORT}/`);
+}).listen(PORT, HOST, () => {
+  console.log(`TokenCat server running at http://localhost:${PORT}/  （${HOST} のみで待ち受け。ブラウザでこのURLを開いてください）`);
 });
