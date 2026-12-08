@@ -1,0 +1,40 @@
+{
+  "totalCalls": 2,
+  "cacheHits": 0,
+  "totalRawTokens": 108189,
+  "totalPrunedTokens": 67580,
+  "totalSavedTokens": 40609,
+  "breakdown": {
+    "w1": 0,
+    "w2": 0,
+    "w3": 0,
+    "w4": 25944,
+    "comp": 14665
+  },
+  "history": [
+    {
+      "time": "8:31:11",
+      "mode": "Prune & Compress",
+      "query": "TokenCat サーバーとモデル設定の仕組みを確認",
+      "rawTokens": 53240,
+      "prunedTokens": 33743,
+      "savedTokens": 19497,
+      "w3": 0,
+      "w4": 12652,
+      "comp": 6845,
+      "cacheHit": false
+    },
+    {
+      "time": "8:43:43",
+      "mode": "Prune & Compress",
+      "query": "TokenCat サーバーとモデル設定の仕組みを確認",
+      "rawTokens": 54949,
+      "prunedTokens": 33837,
+      "savedTokens": 21112,
+      "w3": 0,
+      "w4": 13292,
+      "comp": 7820,
+      "cacheHit": false
+    }
+  ]
+}
